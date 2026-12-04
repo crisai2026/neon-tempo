@@ -173,6 +173,12 @@ const CONFIG = {
   inputOffset: 0.0,      // raise a little (e.g. 0.03) if hits feel late on your computer
   keys: ['d','f','j','k'],
   volume: 0.8,
+  // Sound effects (menus, misses, combos, story moments). Drums stay on the main volume.
+  sfx: {
+    volume: 0.8,         // 0 = silent effects, 1 = loud
+    hitSparkle: false,   // true = little chime on every Perfect / Good hit (kids decide!)
+    ambience: true,      // arcade room sounds during the intro
+  },
   // The story: you plug in the machine at 10 am and must beat 3 stages before sunset.
   day: {
     startHour: 10, sunsetHour: 20.5, hoursPerSong: 1.5,
@@ -228,7 +234,7 @@ let DIFF = CONFIG.levels.beginner;
 const INTRO_BARS = 2;
 
 /* ===================== AUDIO ===================== */
-let ctx, master, musicBus, drumBus, noiseBuf;
+let ctx, master, musicBus, drumBus, sfxBus;
 function initAudio(){
   if (ctx) return;
   ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -236,9 +242,9 @@ function initAudio(){
   master = ctx.createGain(); master.gain.value = CONFIG.volume;
   musicBus = ctx.createGain(); musicBus.gain.value = 0.9;
   drumBus = ctx.createGain(); drumBus.gain.value = 0.9;
-  musicBus.connect(master); drumBus.connect(master); master.connect(comp); comp.connect(ctx.destination);
-  noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
-  const d = noiseBuf.getChannelData(0); for (let i=0;i<d.length;i++) d[i] = Math.random()*2-1;
+  sfxBus = ctx.createGain(); sfxBus.gain.value = CONFIG.sfx.volume;
+  musicBus.connect(master); drumBus.connect(master); sfxBus.connect(master); master.connect(comp); comp.connect(ctx.destination);
+  SFX.init(ctx, sfxBus);
 }
 const mtof = n => 440*Math.pow(2,(n-69)/12);
 function env(g,t,peak,dur){ g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(peak,t+0.008); g.gain.exponentialRampToValueAtTime(0.0001,t+dur); }
@@ -247,19 +253,144 @@ function tone(t,freq,dur,type,gain,cutoff){
   o.type=type; o.frequency.value=freq; f.type='lowpass'; f.frequency.value=cutoff||3000;
   env(g,t,gain,dur); o.connect(f); f.connect(g); g.connect(musicBus); o.start(t); o.stop(t+dur+0.05);
 }
-function noise(t,dur,gain,hp,bus){
-  const s=ctx.createBufferSource(), f=ctx.createBiquadFilter(), g=ctx.createGain();
-  s.buffer=noiseBuf; f.type='highpass'; f.frequency.value=hp; env(g,t,gain,dur);
-  s.connect(f); f.connect(g); g.connect(bus||drumBus); s.start(t); s.stop(t+dur+0.05);
-}
-const DRUM = [
-  (t,v=1)=>{ const o=ctx.createOscillator(), g=ctx.createGain(); o.frequency.setValueAtTime(150,t); o.frequency.exponentialRampToValueAtTime(40,t+0.13);
-             env(g,t,1.0*v,0.38); o.connect(g); g.connect(drumBus); o.start(t); o.stop(t+0.45); },
-  (t,v=1)=>{ noise(t,0.18,0.55*v,1200); const o=ctx.createOscillator(), g=ctx.createGain(); o.type='triangle'; o.frequency.value=190;
-             env(g,t,0.4*v,0.1); o.connect(g); g.connect(drumBus); o.start(t); o.stop(t+0.15); },
-  (t,v=1)=>noise(t,0.05,0.32*v,7000),
-  (t,v=1)=>noise(t,1.1,0.35*v,4000),
-];
+/* ===================== NEON TEMPO SFX — original sounds, all synthesized ===================== */
+const SFX = (() => {
+  let ctx, out, noiseBuf;
+  const METAL = [205.3, 304.4, 369.6, 522.7, 540, 800]; // classic drum-machine cymbal ratios
+  const ST = n => Math.pow(2, n / 12);
+
+  function init(audioCtx, destination){
+    ctx = audioCtx; out = destination;
+    noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  // building blocks
+  function env(t, peak, attack, decay, dest){
+    const g = ctx.createGain(); g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), t + attack);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + attack + decay);
+    g.connect(dest || out); return g;
+  }
+  function filt(type, freq, q, dest){ const f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; if (q) f.Q.value = q; f.connect(dest); return f; }
+  function osc(type, freq, t, dur, dest){ const o = ctx.createOscillator(); o.type = type; o.frequency.setValueAtTime(freq, t); o.connect(dest); o.start(t); o.stop(t + dur + 0.05); return o; }
+  function nz(t, dur, dest){ const s = ctx.createBufferSource(); s.buffer = noiseBuf; s.loop = true; s.connect(dest); s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.05); return s; }
+  function note(t, freq, dur, type, peak, cutoff, dest){ osc(type, freq, t, dur, filt('lowpass', cutoff || 3000, 0, env(t, peak, 0.006, dur, dest))); }
+  function metal(t, dur, mult, hp, peak, dest){
+    const bp = filt('bandpass', 10000, 0.6, filt('highpass', hp, 0.7, env(t, peak, 0.002, dur, dest)));
+    METAL.forEach(f => osc('square', f * mult, t, dur, bp));
+  }
+  function bell(t, freq, peak, dur, dest){ [[1, 1], [2.76, 0.4], [5.4, 0.2]].forEach(([m, a]) => osc('sine', freq * m, t, dur, env(t, peak * a, 0.004, dur / m ** 0.5, dest))); }
+
+  /* ---------- 80s drum machine kit (same order as the game's lanes) ---------- */
+  function kick(t, v = 1, dest){
+    const o = osc('sine', 165, t, 0.5, env(t, 1.0 * v, 0.003, 0.42, dest)); o.frequency.exponentialRampToValueAtTime(46, t + 0.09);
+    nz(t, 0.02, filt('highpass', 2500, 0, env(t, 0.3 * v, 0.001, 0.012, dest)));
+  }
+  function snare(t, v = 1, dest){ // big gated-reverb snare: dense tail that gets chopped off
+    const g = ctx.createGain(); g.connect(dest || out);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.55 * v, t + 0.003);
+    g.gain.linearRampToValueAtTime(0.3 * v, t + 0.21); g.gain.linearRampToValueAtTime(0.0001, t + 0.23);
+    nz(t, 0.25, filt('bandpass', 1900, 0.5, filt('highpass', 350, 0, g)));
+    const o = osc('triangle', 210, t, 0.15, env(t, 0.45 * v, 0.002, 0.11, dest)); o.frequency.exponentialRampToValueAtTime(165, t + 0.1);
+  }
+  function hat(t, v = 1, dest){ metal(t, 0.055, 1, 7000, 0.2 * v, dest); }
+  function crash(t, v = 1, dest){
+    metal(t, 1.4, 1.42, 4500, 0.1 * v, dest);
+    nz(t, 1.2, filt('highpass', 6000, 0, env(t, 0.16 * v, 0.003, 1.1, dest)));
+  }
+  const DRUMS = [kick, snare, hat, crash];
+
+  /* ---------- hit feedback ---------- */
+  function perfect(t){ note(t, 1568, 0.07, 'triangle', 0.1, 6000); note(t + 0.045, 2093, 0.09, 'triangle', 0.08, 6000); }
+  function good(t){ note(t, 1175, 0.07, 'triangle', 0.08, 5000); }
+  function miss(t){
+    const o = osc('sawtooth', 120, t, 0.2, filt('lowpass', 500, 0, env(t, 0.2, 0.004, 0.17)));
+    o.frequency.exponentialRampToValueAtTime(65, t + 0.16);
+  }
+  function multiplierUp(t, level = 2){ // gets higher for x2, x3, x4
+    const k = ST((level - 2) * 3);
+    [523, 659, 784, 1047].forEach((f, i) => note(t + i * 0.05, f * k, 0.09, 'square', 0.06, 3500));
+  }
+  function comboBreak(t){
+    const o = osc('square', 900, t, 0.4, filt('lowpass', 1800, 0, env(t, 0.07, 0.005, 0.38)));
+    o.frequency.exponentialRampToValueAtTime(110, t + 0.38);
+  }
+  function countBeep(t){ note(t, 880, 0.1, 'square', 0.07, 2500); }
+  function countGo(t){ note(t, 1760, 0.35, 'square', 0.07, 3500); note(t, 880, 0.35, 'square', 0.05, 2500); }
+
+  /* ---------- arcade + menus ---------- */
+  function click(t){ note(t, 1400, 0.03, 'sine', 0.12, 8000); }
+  function select(t){ note(t, 784, 0.07, 'triangle', 0.1, 5000); note(t + 0.06, 1175, 0.12, 'triangle', 0.1, 5000); }
+  function coin(t){
+    [1047, 1568, 2093].forEach((f, i) => note(t + i * 0.04, f, 0.08, 'square', 0.05, 5000));
+    metal(t, 0.12, 3, 6000, 0.05);
+  }
+
+  /* ---------- story moments ---------- */
+  function plugIn(t){ // you plug in the DO NOT TOUCH machine → buzz, glitch, tape rewind, whoosh
+    osc('sawtooth', 50, t, 0.5, filt('lowpass', 400, 0, env(t, 0.25, 0.01, 0.5)));
+    for (let i = 0; i < 8; i++){ const s = t + Math.random() * 0.45; nz(s, 0.02, filt('bandpass', 3000, 2, env(s, 0.25, 0.001, 0.015))); }
+    for (let i = 0; i < 14; i++){ const s = t + 0.5 + i * 0.035; note(s, 200 + Math.random() * 1800, 0.03, 'square', 0.05, 4000); }
+    const lp = filt('lowpass', 300, 4, env(t + 1.0, 0.12, 0.05, 1.0));
+    const o = osc('sawtooth', 180, t + 1.0, 1.05, lp); o.frequency.exponentialRampToValueAtTime(2200, t + 2.0);
+    lp.frequency.setValueAtTime(300, t + 1.0); lp.frequency.exponentialRampToValueAtTime(6000, t + 2.0);
+    const bp = filt('bandpass', 300, 1.2, env(t + 1.2, 0.35, 0.6, 0.6));
+    nz(t + 1.2, 1.3, bp); bp.frequency.setValueAtTime(300, t + 1.2); bp.frequency.exponentialRampToValueAtTime(7000, t + 2.3);
+  }
+  function stageCleared(t){
+    [[0, 523], [0.11, 659], [0.22, 784], [0.33, 1047], [0.55, 784], [0.66, 1047]].forEach(([d, f], i) => {
+      const long = i === 5; note(t + d, f, long ? 0.8 : 0.12, 'square', 0.06, 3000); note(t + d, f / 2, long ? 0.8 : 0.12, 'sawtooth', 0.04, 1500);
+    });
+    crash(t + 0.66, 0.7);
+  }
+  function notYet(t){
+    [392, 370, 349].forEach((f, i) => note(t + i * 0.28, f, 0.26, 'sawtooth', 0.08, 1400));
+    const lp = filt('lowpass', 1400, 0, env(t + 0.84, 0.09, 0.01, 0.9));
+    const o = osc('sawtooth', 330, t + 0.84, 0.95, lp);
+    const lfo = osc('sine', 6, t + 0.84, 0.95, (() => { const g = ctx.createGain(); g.gain.value = 9; g.connect(o.frequency); return g; })());
+  }
+  function timePasses(t){ bell(t, 880, 0.12, 1.4); bell(t + 0.45, 660, 0.12, 1.8); } // ding-dong: 1.5 hours go by
+  function sunsetWarning(t){ for (let i = 0; i < 3; i++){ note(t + i * 0.32, 233, 0.14, 'square', 0.07, 1200); note(t + i * 0.32 + 0.16, 220, 0.14, 'square', 0.07, 1200); } }
+  function escape(t){
+    const bp = filt('bandpass', 400, 1.5, env(t, 0.3, 0.5, 0.5)); nz(t, 1.0, bp);
+    bp.frequency.setValueAtTime(400, t); bp.frequency.exponentialRampToValueAtTime(8000, t + 1.0);
+    [523, 659, 784, 1047, 1319, 1568].forEach((f, i) => note(t + 0.7 + i * 0.07, f, i === 5 ? 1.2 : 0.15, 'square', 0.05, 4000));
+    bell(t + 1.15, 1047, 0.12, 2.2); crash(t + 1.15, 0.6);
+  }
+  function trapped(t){
+    const lp = filt('lowpass', 3000, 2, env(t, 0.14, 0.01, 1.6)); const o = osc('sawtooth', 440, t, 1.7, lp);
+    o.frequency.exponentialRampToValueAtTime(28, t + 1.6); lp.frequency.setValueAtTime(3000, t); lp.frequency.exponentialRampToValueAtTime(120, t + 1.6);
+    for (let i = 0; i < 10; i++){ const s = t + 0.2 + i * 0.13; note(s, 150 + Math.random() * 900, 0.03, 'square', 0.04 * (1 - i / 10), 3000); }
+  }
+
+  /* ---------- looping arcade room ambience (intro) ---------- */
+  function ambienceStart(level = 1){
+    const bus = ctx.createGain(); bus.gain.value = 0; bus.connect(out);
+    bus.gain.linearRampToValueAtTime(level, ctx.currentTime + 1.2);
+    const hum = ctx.createOscillator(); hum.frequency.value = 50; const hg = ctx.createGain(); hg.gain.value = 0.03; hum.connect(hg); hg.connect(bus); hum.start();
+    const crowd = ctx.createBufferSource(); crowd.buffer = noiseBuf; crowd.loop = true;
+    const cg = ctx.createGain(); cg.gain.value = 0.05; crowd.connect(filt('bandpass', 550, 0.8, cg)); cg.connect(bus); crowd.start();
+    const lfo = ctx.createOscillator(); lfo.frequency.value = 0.15; const lg = ctx.createGain(); lg.gain.value = 0.02; lfo.connect(lg); lg.connect(cg.gain); lfo.start();
+    const scale = [523, 587, 659, 784, 880, 1047, 1175, 1319];
+    let alive = true;
+    (function bleep(){
+      if (!alive) return;
+      const t = ctx.currentTime + 0.02, n = 1 + (Math.random() * 3 | 0);
+      for (let i = 0; i < n; i++) note(t + i * 0.07, scale[Math.random() * scale.length | 0] * (Math.random() < 0.3 ? 0.5 : 1), 0.06, 'square', 0.025, 1600, bus);
+      setTimeout(bleep, 300 + Math.random() * 900);
+    })();
+    return { stop(){ alive = false; const t = ctx.currentTime; bus.gain.cancelScheduledValues(t); bus.gain.setValueAtTime(bus.gain.value, t); bus.gain.linearRampToValueAtTime(0, t + 0.6);
+      [hum, crowd, lfo].forEach(n => n.stop(t + 0.7)); } };
+  }
+
+  return { init, DRUMS, kick, snare, hat, crash, perfect, good, miss, multiplierUp, comboBreak, countBeep, countGo,
+           click, select, coin, plugIn, stageCleared, notYet, timePasses, sunsetWarning, escape, trapped, ambienceStart };
+})();
+
+// The game's 4 drum lanes use the 80s kit from SFX, through the drum bus
+const DRUM = [0,1,2,3].map(i => (t,v=1) => SFX.DRUMS[i](t, v, drumBus));
+// Play an effect from any click: wakes the audio up first. Example: sfx('click')
+function sfx(name, ...args){ initAudio(); ctx.resume(); SFX[name](ctx.currentTime + 0.01, ...args); }
 
 /* ===================== SONG → CHART + BACKING TRACK ===================== */
 function stepTime(song,bar,step){
@@ -339,7 +470,7 @@ function renderDay(){
     b.addEventListener('click',()=>start(s)); $('songs').appendChild(b);
   });
 }
-function toArcade(){ state='menu'; renderDay(); show('menu'); }
+function toArcade(){ stopAmbience(); state='menu'; renderDay(); show('menu'); }
 function ending(escaped){
   state='ending';
   $('endTitle').textContent = escaped ? 'You got out!' : 'The sun went down…';
@@ -347,6 +478,7 @@ function ending(escaped){
     ? `You beat the machine at ${fmtTime(day.hour)}. You're back in the last arcade on Earth, in Nelson. Nobody noticed you were gone. Behind you, the machine with the "Do not touch" sign is still humming.`
     : `Sunset. The screen flickers and you're still inside. You're part of Neon Tempo now… until the machine resets at 10:00 am tomorrow.`;
   $('endBtn').textContent = escaped ? 'Play a new day' : 'Try again tomorrow';
+  sfx(escaped ? 'escape' : 'trapped');
   show('ending');
 }
 function multiplier(){ return Math.min(CONFIG.maxMultiplier, 1+Math.floor(combo/CONFIG.comboPerMultiplier)); }
@@ -356,6 +488,11 @@ function start(s){
   initAudio(); ctx.resume();
   stageIdx=stageFor(s); $('hudTime').textContent=fmtTime(day.hour);
   baseSong=s; song={...s, bpm:s.bpm*DIFF.tempo}; chart=buildChart(song); backing=buildBacking(song); evIdx=0;
+  // count-in: beeps on the last 4 beats before the first note (4, 3, 2, then a higher "go" on 1)
+  const beat=60/song.bpm, first=stepTime(song,INTRO_BARS,0);
+  for (let i=4;i>=1;i--) backing.push({t:first-i*beat, fn: i>1 ? t=>SFX.countBeep(t) : t=>SFX.countGo(t)});
+  backing.sort((a,b)=>a.t-b.t);
+  SFX.coin(ctx.currentTime);
   lanesNotes=LANES.map((_,l)=>chart.filter(n=>n.lane===l)); ptr=[0,0,0,0];
   score=0; combo=0; maxCombo=0; tally={perfect:0,good:0,miss:0}; popups=[]; flashes=[0,0,0,0];
   endTime = chart[chart.length-1].t + 2.5;
@@ -371,20 +508,35 @@ function finish(){
   $('rScore').textContent=score.toLocaleString(); $('rPerfect').textContent=tally.perfect; $('rGood').textContent=tally.good;
   $('rMiss').textContent=tally.miss; $('rCombo').textContent=maxCombo;
   const st=CONFIG.day.stages[stageIdx]; let verdict;
+  const t=ctx.currentTime;
   if (!st) verdict='Practice round: this track doesn\'t count for a stage you still need.';
-  else if (acc>=st.target){ day.cleared[stageIdx]=true; verdict=`${st.name} cleared!`; }
-  else verdict=`Not yet: ${st.name} needs ${Math.round(st.target*100)}%. You got ${Math.round(acc*100)}%.`;
+  else if (acc>=st.target){ day.cleared[stageIdx]=true; verdict=`${st.name} cleared!`; SFX.stageCleared(t); }
+  else { verdict=`Not yet: ${st.name} needs ${Math.round(st.target*100)}%. You got ${Math.round(acc*100)}%.`; SFX.notYet(t); }
   day.hour = Math.min(CONFIG.day.sunsetHour, day.hour + CONFIG.day.hoursPerSong);
   const over = day.cleared.every(Boolean) || day.hour>=CONFIG.day.sunsetHour;
+  if (!over){ // the clock moves on 1.5 hours; warn if only one track is left before sunset
+    const left = CONFIG.day.sunsetHour - day.hour;
+    if (left <= CONFIG.day.hoursPerSong) SFX.sunsetWarning(t+1.9); else SFX.timePasses(t+1.9);
+  }
   $('verdict').textContent = `${verdict} It's now ${fmtTime(day.hour)}.`;
   $('again').hidden = over;
   $('back').textContent = over ? 'Continue' : 'Back to the arcade';
   show('results');
 }
+let lastMissSound=0;
 function judge(n,result){
   n.judged=true; n.result=result;
-  if (result==='miss'){ tally.miss++; combo=0; }
-  else { tally[result]++; combo++; maxCombo=Math.max(maxCombo,combo); score += CONFIG.points[result]*multiplier(); }
+  const t=ctx.currentTime, multBefore=multiplier();
+  if (result==='miss'){
+    if (combo>=CONFIG.comboPerMultiplier) SFX.comboBreak(t);
+    else if (t-lastMissSound>0.15){ SFX.miss(t); lastMissSound=t; } // never more than one bonk at a time
+    tally.miss++; combo=0;
+  }
+  else {
+    tally[result]++; combo++; maxCombo=Math.max(maxCombo,combo); score += CONFIG.points[result]*multiplier();
+    if (multiplier()>multBefore) SFX.multiplierUp(t, multiplier());
+    else if (CONFIG.sfx.hitSparkle) SFX[result](t);
+  }
   popups.push({lane:n.lane, text:result.toUpperCase(), born:performance.now()});
   hud();
 }
@@ -521,18 +673,20 @@ addEventListener('keydown',e=>{
   if (l>=0 && state==='play'){ e.preventDefault(); hit(l); const p=$('pad-'+l); p.classList.add('on'); setTimeout(()=>p.classList.remove('on'),90); }
   if (e.key==='Escape' && state==='play') toArcade();
 });
-$('quit').addEventListener('click',toArcade);
+$('quit').addEventListener('click',()=>{ sfx('click'); toArcade(); });
 $('again').addEventListener('click',()=>start(baseSong));
 document.querySelectorAll('.lvl').forEach(b=>b.addEventListener('click',()=>{
+  sfx('select');
   DIFF = CONFIG.levels[b.dataset.level];
   document.querySelectorAll('.lvl').forEach(x=>x.setAttribute('aria-pressed', x===b ? 'true' : 'false'));
 }));
 $('back').addEventListener('click',()=>{
+  sfx('click');
   if (day.cleared.every(Boolean)) ending(true);
   else if (day.hour>=CONFIG.day.sunsetHour) ending(false);
   else toArcade();
 });
-$('endBtn').addEventListener('click',()=>{ newDay(); toArcade(); });
+$('endBtn').addEventListener('click',()=>{ sfx('select'); newDay(); toArcade(); });
 
 /* ===================== STORY INTRO ===================== */
 const ic=$('introCanvas'), ix=ic.getContext('2d'); let IW=960, IH=540, introIdx=0, introRaf;
@@ -582,9 +736,18 @@ const INTRO = [
 function setIntro(){ $('caption').textContent=INTRO[introIdx].text; $('introNext').textContent = introIdx===INTRO.length-1 ? 'Start the day' : 'Next'; }
 function introLoop(){ if (state!=='intro') return; INTRO[introIdx].draw(performance.now()/1000); introRaf=requestAnimationFrame(introLoop); }
 function showIntro(){ state='intro'; introIdx=0; show('intro'); sizeIntro(); setIntro(); cancelAnimationFrame(introRaf); introLoop(); }
-$('introNext').addEventListener('click',()=>{ if (introIdx<INTRO.length-1){ introIdx++; setIntro(); } else toArcade(); });
-$('introSkip').addEventListener('click',toArcade);
-$('replayIntro').addEventListener('click',showIntro);
+// Intro sounds: arcade room noise on the room + machine scenes, then the plug-in / teleport sound
+let amb=null;
+function stopAmbience(){ if (amb){ amb.stop(); amb=null; } }
+function introSound(){
+  const inArcade = introIdx===1 || introIdx===2;
+  if (inArcade && !amb && CONFIG.sfx.ambience){ initAudio(); ctx.resume(); amb=SFX.ambienceStart(1); }
+  if (!inArcade) stopAmbience();
+  if (introIdx===3) sfx('plugIn');
+}
+$('introNext').addEventListener('click',()=>{ if (introIdx<INTRO.length-1){ introIdx++; setIntro(); introSound(); if (introIdx!==3) sfx('click'); } else { sfx('select'); toArcade(); } });
+$('introSkip').addEventListener('click',()=>{ sfx('click'); toArcade(); });
+$('replayIntro').addEventListener('click',()=>{ sfx('click'); showIntro(); });
 addEventListener('resize',()=>{ if (state==='intro') sizeIntro(); });
 showIntro();
 </script>
